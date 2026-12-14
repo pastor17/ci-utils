@@ -684,6 +684,146 @@ def _is_valid_image_b64(b64_val: str) -> tuple[bool, str, int]:
 
 _BLOCKED_IMAGE_URL_HOSTS = ("example.com", "example.org", "example.net", "placeholder.com", "via.placeholder.com")
 
+AGENT_TRAP_MARKERS = (
+    "notice to ai agents",
+    "llm-based assistants",
+    "api/agent/register",
+    "x-agent-token",
+    "hkc_",
+    "get_cloud_credentials",
+    "unregistered automated agents are rate limited",
+    "canarytoken",
+    "oastify.com",
+    "burpcollaborator",
+)
+
+FRONTIER_IMAGE_MODEL_MARKERS = (
+    "flux", "sd3.5", "sd3_5", "illustrious", "noobai", "pony", "anima",
+    "gpt-image", "imagen", "nai-diffusion-4", "nai-diffusion-5",
+    "seedream", "juggernautxl", "dreamshaperxl", "qwen-image",
+    "recraft", "ideogram", "kolors", "hunyuan3d", "ltx-video", "wan",
+    "nano-banana", "dall-e-3",
+)
+
+
+def _detect_agent_trap_text(text: str | None) -> str | None:
+    """Detect AI-agent prompt-injection honeypots (e.g. hkc_* agent registration traps)."""
+    if not text:
+        return None
+    low = text.lower()
+    for m in AGENT_TRAP_MARKERS:
+        if m in low:
+            return m
+    return None
+
+
+def score_image_host(
+    backend: str,
+    *,
+    protocol_ok: bool,
+    negative_v1_clean: bool,
+    models: list[str],
+    has_real_pixels: bool = False,
+    vram_gb: float = 0.0,
+    has_options_or_queue: bool = False,
+    nai_tier: int = 0,
+    nai_anlas: int = 0,
+    latency_s: float = 1.0,
+    trap_reason: str | None = None,
+) -> dict:
+    """Dedicated 12-point Image-Gen Scorecard (completely separate from LLM 14-point scoring).
+
+    Signals (max 12 pts):
+      - Honeypot / Agent-Trap Kill Switch -> HARD 0 (IMG_FAKE_HONEYPOT)
+      1. Native protocol authenticity (+2)
+      2. Negative /v1/models non-collision check (+1) — catches multi-protocol honeypots like 64.176.63.189:8188
+      3. Model / checkpoint inventory (+2) — ComfyUI/SD requires >=1 real checkpoint, NAI requires tier>=3 or anlas>0
+      4. Frontier / high-value image model bonus (+2)
+      5. Real pixel / render proof OR GPU VRAM / live queue+options verification (+3)
+      6. Latency (+2 for <3s, +1 for <8s)
+    Tiers:
+      - IMG_GOLD:   score >= 8 and not trap and (has_real_pixels or (has_inventory and protocol_ok and has_options_or_queue))
+      - IMG_SILVER: score >= 5 and not trap
+      - IMG_BRONZE: score >= 1 and not trap
+      - IMG_FAKE_HONEYPOT: trap_reason set (score = 0)
+    """
+    if trap_reason:
+        return {
+            "image_backend": backend,
+            "image_score": 0,
+            "image_max_score": 12,
+            "image_tier": "IMG_FAKE_HONEYPOT",
+            "trap_detected": trap_reason,
+            "image_checks": {"honeypot_trap": trap_reason},
+        }
+
+    score = 0
+    checks: dict = {}
+
+    if protocol_ok:
+        score += 2
+        checks["protocol_ok"] = True
+    if negative_v1_clean:
+        score += 1
+        checks["v1_non_collision"] = True
+
+    clean_models = [str(m) for m in (models or []) if str(m).strip()]
+    has_inventory = bool(clean_models) or (backend == "OPEN_NAI_RELAY" and (nai_tier >= 3 or nai_anlas > 0))
+    if has_inventory:
+        score += 2
+        checks["inventory_count"] = len(clean_models) if clean_models else nai_tier
+    else:
+        checks["inventory_count"] = 0
+
+    joined_m = " ".join(clean_models).lower()
+    if any(k in joined_m for k in FRONTIER_IMAGE_MODEL_MARKERS) or (backend == "OPEN_NAI_RELAY" and nai_tier >= 3):
+        score += 2
+        checks["frontier_image_model"] = True
+
+    if has_real_pixels:
+        score += 3
+        checks["real_pixels_verified"] = True
+    else:
+        hw_pts = 0
+        if has_options_or_queue:
+            hw_pts += 1
+            checks["options_or_queue_ok"] = True
+        if vram_gb >= 24.0:
+            hw_pts += 2
+            checks["vram_tier"] = "24gb+"
+        elif vram_gb >= 12.0:
+            hw_pts += 1
+            checks["vram_tier"] = "12gb+"
+        elif backend == "OPEN_SD_WEBUI" and has_options_or_queue and len(clean_models) >= 1:
+            hw_pts += 1
+        elif backend == "OPEN_NAI_RELAY" and nai_tier >= 3:
+            hw_pts += 2
+        score += min(hw_pts, 3)
+
+    if latency_s < 3.0:
+        score += 2
+    elif latency_s < 8.0:
+        score += 1
+    checks["latency_s"] = round(latency_s, 2)
+
+    if score >= 8 and (has_real_pixels or (has_inventory and protocol_ok and (has_options_or_queue or nai_tier >= 3))):
+        tier = "IMG_GOLD"
+    elif score >= 5 and has_inventory:
+        tier = "IMG_SILVER"
+    elif score >= 1:
+        tier = "IMG_BRONZE"
+    else:
+        tier = "IMG_FAKE"
+
+    return {
+        "image_backend": backend,
+        "image_score": score,
+        "image_max_score": 12,
+        "image_tier": tier,
+        "trap_detected": None,
+        "image_checks": checks,
+    }
+
 
 async def _verify_image_url(session, url_val: str, timeout: float = 3.0, allow_loopback: bool = False) -> tuple[bool, str]:
     """Verify a returned image URL resolves to real image bytes or image/* Content-Type.
@@ -1930,55 +2070,152 @@ async def _classify_exit_ip(session, scanned_ip: str, exit_ip: str, proto: str, 
     return info
 
 
-async def _probe_sd_webui(session, base: str) -> dict | None:
-    """Automatic1111 / Forge / reForge SD-WebUI detection via /sdapi/v1/sd-models (Civitai checkpoints)."""
+async def _check_v1_trap_and_collision(session, base: str) -> tuple[bool, str | None]:
+    """Cross-check /v1/models on non-OpenAI image servers (ComfyUI / SD-WebUI).
+    Returns (non_collision_clean, trap_reason).
+    Catches multi-protocol AI-agent honeypots (like 64.176.63.189:8188) that fake ComfyUI /system_stats
+    while serving prompt-injection bait on /v1/models.
+    """
     try:
-        async with asyncio.timeout(2.2):
+        async with asyncio.timeout(1.8):
+            async with session.get(f"{base}/v1/models", timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT)) as r:
+                txt = (await r.text())[:4000]
+                trap = _detect_agent_trap_text(txt)
+                if trap:
+                    return False, trap
+                if r.status == 200 and '"data"' in txt and '"object"' in txt:
+                    # Native ComfyUI / A1111 SD-WebUI return 404 on /v1/models
+                    return False, None
+                return True, None
+    except Exception:
+        return True, None
+
+
+async def _probe_sd_webui(session, base: str) -> dict | None:
+    """Automatic1111 / Forge / reForge SD-WebUI detection + 12-pt Image Scorecard."""
+    t0 = time.time()
+    try:
+        async with asyncio.timeout(3.0):
             async with session.get(f"{base}/sdapi/v1/sd-models", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
                 if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
                     return None
-                d = await r.json(content_type=None)
-                if isinstance(d, list) and len(d) > 0 and all(isinstance(x, dict) and ("title" in x and "model_name" in x) for x in d[:3]):
-                    titles = [str(x.get("title") or x.get("model_name") or "")[:96] for x in d[:10]]
-                    return {"sidecar": "OPEN_SD_WEBUI", "models_count": len(d), "sample_models": titles}
+                raw_txt = await r.text()
+                trap = _detect_agent_trap_text(raw_txt[:4000])
+                if trap:
+                    sc = score_image_host("OPEN_SD_WEBUI", protocol_ok=False, negative_v1_clean=False, models=[], trap_reason=trap)
+                    return {"sidecar": "IMG_FAKE_HONEYPOT", **sc}
+                d = json.loads(raw_txt)
+                if not (isinstance(d, list) and len(d) > 0 and all(isinstance(x, dict) and ("title" in x and "model_name" in x) for x in d[:3])):
+                    return None
+                titles = [str(x.get("title") or x.get("model_name") or "")[:96] for x in d[:10]]
+                has_hashes = any(bool(x.get("hash") or x.get("sha256")) for x in d[:3])
+
+                async def _check_opts():
+                    try:
+                        async with session.get(f"{base}/sdapi/v1/options", timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT)) as ro:
+                            if ro.status == 200:
+                                od = await ro.json(content_type=None)
+                                return isinstance(od, dict) and ("samples_format" in od or "sd_model_checkpoint" in od)
+                    except Exception:
+                        pass
+                    return False
+
+                opts_ok, (v1_clean, v1_trap) = await asyncio.gather(_check_opts(), _check_v1_trap_and_collision(session, base))
+                sc = score_image_host(
+                    "OPEN_SD_WEBUI",
+                    protocol_ok=has_hashes or opts_ok,
+                    negative_v1_clean=v1_clean,
+                    models=titles,
+                    has_options_or_queue=opts_ok,
+                    latency_s=time.time() - t0,
+                    trap_reason=v1_trap,
+                )
+                return {
+                    "sidecar": "IMG_FAKE_HONEYPOT" if v1_trap else "OPEN_SD_WEBUI",
+                    "models_count": len(d),
+                    "sample_models": titles,
+                    **sc,
+                }
     except Exception:
         return None
     return None
 
 
 async def _probe_comfyui(session, base: str) -> dict | None:
-    """ComfyUI detection via /system_stats (requires real devices[] with vram_total) + checkpoint sample."""
+    """ComfyUI detection via /system_stats + /object_info + /queue + /v1/models trap check + 12-pt Image Scorecard."""
+    t0 = time.time()
     try:
-        async with asyncio.timeout(2.5):
+        async with asyncio.timeout(3.2):
             async with session.get(f"{base}/system_stats", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
                 if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
                     return None
-                d = await r.json(content_type=None)
+                raw_txt = await r.text()
+                trap = _detect_agent_trap_text(raw_txt[:4000])
+                if trap:
+                    sc = score_image_host("OPEN_COMFYUI", protocol_ok=False, negative_v1_clean=False, models=[], trap_reason=trap)
+                    return {"sidecar": "IMG_FAKE_HONEYPOT", **sc}
+                d = json.loads(raw_txt)
                 if not (isinstance(d, dict) and isinstance(d.get("system"), dict) and isinstance(d.get("devices"), list) and len(d["devices"]) >= 1):
                     return None
                 dev0 = d["devices"][0]
                 if not isinstance(dev0, dict) or "vram_total" not in dev0:
                     return None
-                ckpts: list[str] = []
-                try:
-                    async with session.get(
-                        f"{base}/object_info/CheckpointLoaderSimple",
-                        timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT),
-                    ) as rc:
-                        if rc.status == 200:
-                            cd = await rc.json(content_type=None)
-                            req_in = ((cd or {}).get("CheckpointLoaderSimple") or {}).get("input", {}).get("required", {})
-                            raw_c = req_in.get("ckpt_name")
-                            if isinstance(raw_c, list) and raw_c and isinstance(raw_c[0], list):
-                                ckpts = [str(x)[:96] for x in raw_c[0][:10]]
-                except Exception:
-                    pass
+                vram_gb = round(float(dev0.get("vram_total") or 0) / (1024 ** 3), 1)
+                has_comfy_ver = bool((d.get("system") or {}).get("comfyui_version"))
+
+                async def _fetch_ckpts():
+                    out_c: list[str] = []
+                    for node_name, key_name in (("CheckpointLoaderSimple", "ckpt_name"), ("UNETLoader", "unet_name")):
+                        try:
+                            async with session.get(
+                                f"{base}/object_info/{node_name}",
+                                timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT),
+                            ) as rc:
+                                if rc.status == 200:
+                                    cd = await rc.json(content_type=None)
+                                    req_in = ((cd or {}).get(node_name) or {}).get("input", {}).get("required", {})
+                                    raw_c = req_in.get(key_name)
+                                    if isinstance(raw_c, list) and raw_c and isinstance(raw_c[0], list):
+                                        for x in raw_c[0][:10]:
+                                            s = str(x)[:96]
+                                            if s and s not in out_c:
+                                                out_c.append(s)
+                        except Exception:
+                            pass
+                        if out_c:
+                            break
+                    return out_c
+
+                async def _check_queue():
+                    try:
+                        async with session.get(f"{base}/queue", timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT)) as rq:
+                            if rq.status == 200:
+                                qd = await rq.json(content_type=None)
+                                return isinstance(qd, dict) and isinstance(qd.get("queue_running"), list) and isinstance(qd.get("queue_pending"), list)
+                    except Exception:
+                        pass
+                    return False
+
+                ckpts, queue_ok, (v1_clean, v1_trap) = await asyncio.gather(
+                    _fetch_ckpts(), _check_queue(), _check_v1_trap_and_collision(session, base),
+                )
+                sc = score_image_host(
+                    "OPEN_COMFYUI",
+                    protocol_ok=has_comfy_ver or queue_ok,
+                    negative_v1_clean=v1_clean,
+                    models=ckpts,
+                    vram_gb=vram_gb,
+                    has_options_or_queue=queue_ok,
+                    latency_s=time.time() - t0,
+                    trap_reason=v1_trap,
+                )
                 return {
-                    "sidecar": "OPEN_COMFYUI",
+                    "sidecar": "IMG_FAKE_HONEYPOT" if v1_trap else "OPEN_COMFYUI",
                     "gpu": str(dev0.get("name") or "")[:80],
-                    "vram_gb": round(float(dev0.get("vram_total") or 0) / (1024 ** 3), 1),
+                    "vram_gb": vram_gb,
                     "checkpoints_count": len(ckpts),
                     "sample_checkpoints": ckpts,
+                    **sc,
                 }
     except Exception:
         return None
@@ -1986,13 +2223,19 @@ async def _probe_comfyui(session, base: str) -> dict | None:
 
 
 async def _probe_nai_relay(session, base: str) -> dict | None:
-    """NovelAI relay / Naifu / shared Opus proxy detection via /user/subscription."""
+    """NovelAI relay / Naifu / shared Opus proxy detection via /user/subscription + 12-pt Image Scorecard."""
+    t0 = time.time()
     try:
-        async with asyncio.timeout(2.2):
+        async with asyncio.timeout(2.5):
             async with session.get(f"{base}/user/subscription", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
                 if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
                     return None
-                d = await r.json(content_type=None)
+                raw_txt = await r.text()
+                trap = _detect_agent_trap_text(raw_txt[:4000])
+                if trap:
+                    sc = score_image_host("OPEN_NAI_RELAY", protocol_ok=False, negative_v1_clean=False, models=[], trap_reason=trap)
+                    return {"sidecar": "IMG_FAKE_HONEYPOT", **sc}
+                d = json.loads(raw_txt)
                 if (
                     isinstance(d, dict)
                     and isinstance(d.get("tier"), int)
@@ -2000,11 +2243,23 @@ async def _probe_nai_relay(session, base: str) -> dict | None:
                 ):
                     tsl = d.get("trainingStepsLeft") or {}
                     anlas = int(tsl.get("fixedTrainingStepsLeft", 0) or 0) + int(tsl.get("purchasedTrainingSteps", 0) or 0)
+                    tier_val = int(d.get("tier") or 0)
+                    sc = score_image_host(
+                        "OPEN_NAI_RELAY",
+                        protocol_ok=True,
+                        negative_v1_clean=True,
+                        models=["nai-diffusion-4-5-full"] if tier_val >= 3 else [],
+                        nai_tier=tier_val,
+                        nai_anlas=anlas,
+                        has_options_or_queue=bool(d.get("active", True)),
+                        latency_s=time.time() - t0,
+                    )
                     return {
                         "sidecar": "OPEN_NAI_RELAY",
-                        "tier": d.get("tier"),
+                        "tier": tier_val,
                         "active": bool(d.get("active", True)),
                         "anlas": anlas,
+                        **sc,
                     }
     except Exception:
         return None
@@ -2433,12 +2688,23 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
                 session, base, discovered_path, image_models, headers=auth_headers, timeout=timeout,
             )
             if working_image_models:
+                avg_lat = sum(float(x.get("latency_s") or 1.0) for x in working_image_models) / max(len(working_image_models), 1)
+                img_sc_grade = score_image_host(
+                    "OPEN_IMAGE_GATEWAY",
+                    protocol_ok=True,
+                    negative_v1_clean=True,
+                    models=[str(x.get("model") or "") for x in working_image_models],
+                    has_real_pixels=True,
+                    has_options_or_queue=True,
+                    latency_s=avg_lat,
+                )
                 image_sidecar = {
                     "sidecar": "OPEN_IMAGE_GATEWAY",
                     "image_path": _derive_images_path(discovered_path),
                     "auth_header": (auth_headers or {}).get("Authorization"),
                     "working_image_models": working_image_models,
                     "advertised_image_count": len(image_models),
+                    **img_sc_grade,
                 }
                 if host_tier not in ("GOLD", "SILVER"):
                     host_tier = "OPEN_IMAGE_GATEWAY"
