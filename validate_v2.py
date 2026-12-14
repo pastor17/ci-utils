@@ -126,7 +126,34 @@ NON_CHAT_KEYWORDS = [
     "flux", "cogview", "sora", "midjourney", "gpt-image", "imagen",
     "nano-banana", "seedance", "seedream", "veo-", "wan-", "kling",
     "luma", "runway", "hailuo", "ideogram", "recraft", "suno", "udio",
+    "nai-diffusion", "novelai", "kolors", "wanx", "sdxl", "sd3",
+    "illustrious", "noobai", "pony", "hunyuan-image", "qwen-image",
 ]
+
+IMAGE_GEN_KEYWORDS = (
+    "gpt-image", "dall-e", "dalle", "flux", "imagen", "nano-banana",
+    "stable-diffusion", "sdxl", "sd3", "kolors", "midjourney", "mj-",
+    "ideogram", "recraft", "cogview", "wanx", "seedream", "hunyuan-image",
+    "qwen-image", "nai-diffusion", "novelai", "civitai", "illustrious",
+    "noobai", "pony", "omnigen", "hidream", "playground-v", "-image",
+)
+
+IMAGE_PRIORITY_PREFIXES = (
+    "gpt-image-2", "gpt-image-1", "gpt-5-image", "gpt-5.4-image",
+    "nai-diffusion-5", "nai-diffusion-4", "novelai",
+    "flux-pro", "flux-1.1-pro", "flux.1-kontext", "flux-dev", "flux",
+    "imagen-4", "imagen-3", "gemini-3-pro-image", "gemini-3.1-flash-image", "nano-banana",
+    "ideogram", "recraft", "midjourney", "seedream", "qwen-image",
+    "dall-e-3", "kolors", "illustrious", "noobai", "pony", "sdxl", "sd3",
+)
+
+COMFYUI_SIDECAR_PORTS = {8188, 7860, 7861, 8000, 8080}
+SD_WEBUI_SIDECAR_PORTS = {7860, 7861, 8000, 8080, 8081, 8085}
+NAI_RELAY_SIDECAR_PORTS = {3000, 3001, 5000, 7860, 8000, 8080, 8081}
+IMAGE_SIDECAR_PORTS = COMFYUI_SIDECAR_PORTS | SD_WEBUI_SIDECAR_PORTS | NAI_RELAY_SIDECAR_PORTS
+PURE_IMAGE_PORTS = {8188}
+IMAGE_PROBE_CAP = int(os.environ.get("IMAGE_PROBE_CAP", "3"))
+IMAGE_HOST_BUDGET = float(os.environ.get("IMAGE_HOST_BUDGET", "12.0"))
 
 STUB_MARKERS = [
     "as an ai language model", "i'm a helpful ai assistant", "i'm just an ai",
@@ -594,6 +621,195 @@ def _parse_sse_fallback(raw_txt: str) -> dict | None:
 def is_chat_model(m_name: str) -> bool:
     low = m_name.lower()
     return not any(k in low for k in NON_CHAT_KEYWORDS)
+
+
+def is_image_model(m_name: str) -> bool:
+    """True when a model ID from /v1/models is an image-generation model (not audio/video/embed)."""
+    low = str(m_name or "").lower()
+    if not low:
+        return False
+    if any(bad in low for bad in ("embed", "rerank", "whisper", "tts", "moderation", "clip", "sora", "veo-", "kling", "seedance", "runway", "luma", "hailuo", "suno", "udio", "video")):
+        return False
+    return any(k in low for k in IMAGE_GEN_KEYWORDS)
+
+
+def sort_image_models_by_priority(models: list[str]) -> list[str]:
+    def _rank(m: str) -> tuple[int, str]:
+        low = m.lower()
+        for idx, pref in enumerate(IMAGE_PRIORITY_PREFIXES):
+            if pref in low:
+                return (idx, m)
+        return (len(IMAGE_PRIORITY_PREFIXES) + 1, m)
+    return sorted(list(dict.fromkeys(models)), key=_rank)
+
+
+def _derive_images_path(discovered_path: str) -> str:
+    dp = (discovered_path or "/v1/models").rstrip("/")
+    if dp.endswith("/models"):
+        return dp[:-len("/models")] + "/images/generations"
+    return "/v1/images/generations"
+
+
+def _is_real_image_magic(raw: bytes) -> tuple[bool, str]:
+    if len(raw) < 12:
+        return False, "too_small"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True, "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return True, "jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True, "webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return True, "gif"
+    return False, "bad_magic"
+
+
+def _is_valid_image_b64(b64_val: str) -> tuple[bool, str, int]:
+    """Decode base64 image payload and verify real PNG/JPEG/WebP/GIF magic header + minimum size."""
+    import base64
+    if not isinstance(b64_val, str) or len(b64_val) < 120:
+        return False, "too_short", 0
+    s = b64_val.strip()
+    if "," in s[:64] and s.startswith("data:image/"):
+        s = s.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(s, validate=False)
+    except Exception:
+        return False, "bad_b64", 0
+    if len(raw) < 256:
+        return False, "too_small", len(raw)
+    ok_magic, fmt = _is_real_image_magic(raw)
+    return ok_magic, fmt, len(raw)
+
+
+_BLOCKED_IMAGE_URL_HOSTS = ("example.com", "example.org", "example.net", "placeholder.com", "via.placeholder.com")
+
+
+async def _verify_image_url(session, url_val: str, timeout: float = 3.0, allow_loopback: bool = False) -> tuple[bool, str]:
+    """Verify a returned image URL resolves to real image bytes or image/* Content-Type.
+    Rejects placeholders, HTML responses, and non-public/link-local/metadata SSRF IPs.
+    """
+    from urllib.parse import urlparse
+    if not isinstance(url_val, str) or not url_val.startswith(("http://", "https://")) or len(url_val) > 2048:
+        return False, "bad_url"
+    parsed = urlparse(url_val)
+    host = (parsed.hostname or "").lower()
+    if not host or any(host == b or host.endswith("." + b) for b in _BLOCKED_IMAGE_URL_HOSTS):
+        return False, "blocked_host"
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            if not (allow_loopback and ip_obj.is_loopback):
+                return False, "non_public_ip"
+    except ValueError:
+        if host == "localhost" and not allow_loopback:
+            return False, "non_public_ip"
+    try:
+        async with asyncio.timeout(timeout):
+            async with session.get(
+                url_val,
+                headers={"Range": "bytes=0-31"},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=timeout, connect=CONNECT_TIMEOUT),
+            ) as r:
+                if r.status not in (200, 206):
+                    return False, f"http_{r.status}"
+                ct = (r.headers.get("Content-Type") or "").lower()
+                if "html" in ct:
+                    return False, "html_response"
+                head = await r.content.read(32)
+                ok_magic, fmt = _is_real_image_magic(head)
+                if ok_magic:
+                    return True, fmt
+                if ct.startswith("image/") and len(head) >= 12:
+                    return True, ct.split("/", 1)[1].split(";", 1)[0].strip()
+                return False, "not_image_bytes"
+    except Exception:
+        return False, "fetch_error"
+
+
+async def _probe_image_models(
+    session,
+    base: str,
+    discovered_path: str,
+    image_models: list[str],
+    headers: dict | None = None,
+    timeout: float = 10.0,
+    cap: int = IMAGE_PROBE_CAP,
+) -> list[dict]:
+    """Lightweight post-chat verification of up to `cap` image models via POST /v1/images/generations.
+    Never steals LLM HOST_BUDGET; runs inside its own short wall-clock cap (IMAGE_HOST_BUDGET).
+    Omits forced `size` (since DALL-E 3 / GPT-Image-1 / Flux reject 256x256 with HTTP 400) and requires
+    real decoded image magic bytes (PNG/JPEG/WebP/GIF) or a verified image URL.
+    """
+    if not image_models or cap <= 0:
+        return []
+    img_path = _derive_images_path(discovered_path)
+    targets = sort_image_models_by_priority(image_models)[:cap]
+    req_headers = dict(headers) if isinstance(headers, dict) else {}
+    req_headers.setdefault("Content-Type", "application/json")
+    working: list[dict] = []
+    try:
+        async with asyncio.timeout(IMAGE_HOST_BUDGET):
+            for model_id in targets:
+                payload = {
+                    "model": model_id,
+                    "prompt": "a simple red circle on a plain white background",
+                    "n": 1,
+                }
+                t0 = time.time()
+                try:
+                    async with session.post(
+                        f"{base}{img_path}",
+                        json=payload,
+                        headers=req_headers,
+                        timeout=aiohttp.ClientTimeout(total=min(timeout, 9.0), connect=CONNECT_TIMEOUT),
+                    ) as r:
+                        if r.status in (401, 403, 404, 405, 502, 503):
+                            # Fast snap on route-level auth/missing-endpoint errors
+                            if r.status in (401, 404, 405):
+                                break
+                            continue
+                        if r.status != 200:
+                            continue
+                        ct = (r.headers.get("Content-Type") or "").lower()
+                        if "html" in ct:
+                            continue
+                        body = await r.json(content_type=None)
+                        if not isinstance(body, dict) or body.get("error"):
+                            continue
+                        items = body.get("data")
+                        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                            continue
+                        first = items[0]
+                        b64_val = first.get("b64_json")
+                        url_val = first.get("url")
+                        if b64_val:
+                            ok_img, fmt, nbytes = _is_valid_image_b64(b64_val)
+                            if ok_img:
+                                working.append({
+                                    "model": model_id,
+                                    "image_path": img_path,
+                                    "format": fmt,
+                                    "bytes": nbytes,
+                                    "latency_s": round(time.time() - t0, 2),
+                                })
+                        elif url_val:
+                            allow_lb = base.startswith(("http://127.0.0.1", "http://localhost"))
+                            ok_u, ufmt = await _verify_image_url(session, url_val, timeout=3.0, allow_loopback=allow_lb)
+                            if ok_u:
+                                working.append({
+                                    "model": model_id,
+                                    "image_path": img_path,
+                                    "format": f"url:{ufmt}",
+                                    "url_host": url_val.split("/", 3)[2] if "://" in url_val else "",
+                                    "latency_s": round(time.time() - t0, 2),
+                                })
+                except Exception:
+                    continue
+    except asyncio.TimeoutError:
+        pass
+    return working
 
 
 def _build_completion_request(chat_path: str, model: str, prompt: str, max_tokens: int, stream: bool, headers: dict | None, extra_payload: dict | None):
@@ -1714,6 +1930,105 @@ async def _classify_exit_ip(session, scanned_ip: str, exit_ip: str, proto: str, 
     return info
 
 
+async def _probe_sd_webui(session, base: str) -> dict | None:
+    """Automatic1111 / Forge / reForge SD-WebUI detection via /sdapi/v1/sd-models (Civitai checkpoints)."""
+    try:
+        async with asyncio.timeout(2.2):
+            async with session.get(f"{base}/sdapi/v1/sd-models", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
+                if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
+                    return None
+                d = await r.json(content_type=None)
+                if isinstance(d, list) and len(d) > 0 and all(isinstance(x, dict) and ("title" in x and "model_name" in x) for x in d[:3]):
+                    titles = [str(x.get("title") or x.get("model_name") or "")[:96] for x in d[:10]]
+                    return {"sidecar": "OPEN_SD_WEBUI", "models_count": len(d), "sample_models": titles}
+    except Exception:
+        return None
+    return None
+
+
+async def _probe_comfyui(session, base: str) -> dict | None:
+    """ComfyUI detection via /system_stats (requires real devices[] with vram_total) + checkpoint sample."""
+    try:
+        async with asyncio.timeout(2.5):
+            async with session.get(f"{base}/system_stats", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
+                if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
+                    return None
+                d = await r.json(content_type=None)
+                if not (isinstance(d, dict) and isinstance(d.get("system"), dict) and isinstance(d.get("devices"), list) and len(d["devices"]) >= 1):
+                    return None
+                dev0 = d["devices"][0]
+                if not isinstance(dev0, dict) or "vram_total" not in dev0:
+                    return None
+                ckpts: list[str] = []
+                try:
+                    async with session.get(
+                        f"{base}/object_info/CheckpointLoaderSimple",
+                        timeout=aiohttp.ClientTimeout(total=1.5, connect=CONNECT_TIMEOUT),
+                    ) as rc:
+                        if rc.status == 200:
+                            cd = await rc.json(content_type=None)
+                            req_in = ((cd or {}).get("CheckpointLoaderSimple") or {}).get("input", {}).get("required", {})
+                            raw_c = req_in.get("ckpt_name")
+                            if isinstance(raw_c, list) and raw_c and isinstance(raw_c[0], list):
+                                ckpts = [str(x)[:96] for x in raw_c[0][:10]]
+                except Exception:
+                    pass
+                return {
+                    "sidecar": "OPEN_COMFYUI",
+                    "gpu": str(dev0.get("name") or "")[:80],
+                    "vram_gb": round(float(dev0.get("vram_total") or 0) / (1024 ** 3), 1),
+                    "checkpoints_count": len(ckpts),
+                    "sample_checkpoints": ckpts,
+                }
+    except Exception:
+        return None
+    return None
+
+
+async def _probe_nai_relay(session, base: str) -> dict | None:
+    """NovelAI relay / Naifu / shared Opus proxy detection via /user/subscription."""
+    try:
+        async with asyncio.timeout(2.2):
+            async with session.get(f"{base}/user/subscription", timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT)) as r:
+                if r.status != 200 or "html" in (r.headers.get("Content-Type") or "").lower():
+                    return None
+                d = await r.json(content_type=None)
+                if (
+                    isinstance(d, dict)
+                    and isinstance(d.get("tier"), int)
+                    and (isinstance(d.get("trainingStepsLeft"), dict) or isinstance(d.get("perks"), dict))
+                ):
+                    tsl = d.get("trainingStepsLeft") or {}
+                    anlas = int(tsl.get("fixedTrainingStepsLeft", 0) or 0) + int(tsl.get("purchasedTrainingSteps", 0) or 0)
+                    return {
+                        "sidecar": "OPEN_NAI_RELAY",
+                        "tier": d.get("tier"),
+                        "active": bool(d.get("active", True)),
+                        "anlas": anlas,
+                    }
+    except Exception:
+        return None
+    return None
+
+
+async def _probe_image_sidecars(session, port: int, base: str) -> dict | None:
+    """Run port-scoped SD-WebUI, ComfyUI, and NovelAI relay probes in parallel under one 2.5s cap."""
+    tasks = []
+    if port in COMFYUI_SIDECAR_PORTS:
+        tasks.append(_probe_comfyui(session, base))
+    if port in SD_WEBUI_SIDECAR_PORTS:
+        tasks.append(_probe_sd_webui(session, base))
+    if port in NAI_RELAY_SIDECAR_PORTS:
+        tasks.append(_probe_nai_relay(session, base))
+    if not tasks:
+        return None
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for res in results:
+        if isinstance(res, dict) and res.get("sidecar"):
+            return res
+    return None
+
+
 async def _sidecar_triage(session, ip: str, port: int, base: str) -> dict | None:
     """Sidecar triage for non-LLM high-value infra:
     1. Port 2375 Docker 5-point read-side authenticity gate
@@ -1904,10 +2219,10 @@ async def _sidecar_triage(session, ip: str, port: int, base: str) -> dict | None
             pass
 
     if port not in PURE_PROXY_PORTS:
-        for p_path, p_kind in (("/api/status", "newapi"), ("/api/config", "open_webui")):
+        async def _probe_panel(p_path: str, p_kind: str):
             try:
                 async with asyncio.timeout(2.5):
-                    async with session.get(f"{base}{p_path}", timeout=aiohttp.ClientTimeout(total=2.5)) as r:
+                    async with session.get(f"{base}{p_path}", timeout=aiohttp.ClientTimeout(total=2.5, connect=CONNECT_TIMEOUT)) as r:
                         if r.status == 200:
                             d = await r.json(content_type=None)
                             if isinstance(d, dict):
@@ -1918,7 +2233,20 @@ async def _sidecar_triage(session, ip: str, port: int, base: str) -> dict | None
                                 if p_kind == "open_webui" and inner.get("enable_signup") is True:
                                     return {"sidecar": "OPEN_SIGNUP_WEBUI", "name": inner.get("name")}
             except Exception:
-                pass
+                return None
+            return None
+
+        http_sidecar_tasks = []
+        if port in IMAGE_SIDECAR_PORTS:
+            http_sidecar_tasks.append(_probe_image_sidecars(session, port, base))
+        if port not in PURE_IMAGE_PORTS:
+            http_sidecar_tasks.append(_probe_panel("/api/status", "newapi"))
+            http_sidecar_tasks.append(_probe_panel("/api/config", "open_webui"))
+        if http_sidecar_tasks:
+            sc_results = await asyncio.gather(*http_sidecar_tasks, return_exceptions=True)
+            for sc_res in sc_results:
+                if isinstance(sc_res, dict) and sc_res.get("sidecar"):
+                    return sc_res
 
     if port in PROXY_CANDIDATE_PORTS:
         # 1. Try SOCKS5 no-auth tunnel first on SOCKS/Mixed ports (Clash 7890, v2ray 10808, Sing-box 2080, SOCKS 1080)
@@ -1965,11 +2293,15 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
     base = f"{scheme}://{ip}:{port}"
     host_t0 = time.time()
     async with sem:
-        # Fast-path pure proxy/tunnel ports (1080, 7890, 10808, 3128, etc.) straight to proxy triage
-        if port in PURE_PROXY_PORTS or port in CONTROL_PLANE_PORTS:
+        # Fast-path pure proxy/tunnel, control-plane, and ComfyUI-only (:8188) ports straight to sidecar triage
+        if port in PURE_PROXY_PORTS or port in CONTROL_PLANE_PORTS or port in PURE_IMAGE_PORTS:
             sidecar = await _sidecar_triage(session, ip, port, base)
+            err_kind = (
+                "pure_proxy_port" if port in PURE_PROXY_PORTS
+                else ("control_plane_port" if port in CONTROL_PLANE_PORTS else "pure_image_port")
+            )
             result = {"host": host, "tier": sidecar["sidecar"] if sidecar else "DEAD",
-                      "error": "pure_proxy_port" if port in PURE_PROXY_PORTS else "control_plane_port",
+                      "error": err_kind,
                       "sidecar": sidecar, "working_models": []}
             _ledger_write(ledger_fp, ledger_lock, result)
             return result
@@ -2002,16 +2334,18 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
             discovered_path, discovered_chat, raw_models = discovered
             auth_headers = None
 
-        # Filter to chat models only and priority-sort frontier/tea-channel aliases first!
+        # Separate chat models (priority #1) from image-gen models (tested post-chat under tight cap).
+        image_models = [m for m in raw_models if is_image_model(m)]
         chat_models = [m for m in raw_models if is_chat_model(m)]
-        if not chat_models:
-            chat_models = raw_models  # fallback if all got filtered
+        pure_image_host = (not chat_models and bool(image_models))
+        if not chat_models and not pure_image_host:
+            chat_models = raw_models  # fallback if all got filtered (e.g. non-image unknown IDs)
         chat_models = sort_models_by_priority(chat_models)
 
         # Y6 (2026-10-26): resume — carry previously-ALIVE models forward and spend this
         # pass's budget on the tail a prior pass never reached. Failed models are NOT
         # skipped, so a transient timeout is re-attempted on every pass.
-        reused, models_to_test = resume_plan(chat_models, prior_alive or {}, max_models)
+        reused, models_to_test = resume_plan(chat_models, prior_alive or {}, max_models) if not pure_image_host else ([], [])
 
         # Step 2: adaptive in-host concurrency (MODEL_SEM_START → MODEL_SEM_MAX once the
         # host proves fast and 429-free; a slow/throttled router keeps the safe width).
@@ -2089,6 +2423,26 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
         else:
             host_tier = "FAKE"
 
+        # Post-chat image-generation gateway check (zero impact on LLM HOST_BUDGET or GOLD/SILVER tiers).
+        # Skipped on honeypots and canned-stub/canarytoken hosts so we never probe or wire trap hosts.
+        working_image_models: list[dict] = []
+        image_sidecar = None
+        stub_trap_hits = [r for r in results if r.get("tier") == "FAKE_CANNED_STUB"]
+        if image_models and not honeypot_hits and not stub_trap_hits:
+            working_image_models = await _probe_image_models(
+                session, base, discovered_path, image_models, headers=auth_headers, timeout=timeout,
+            )
+            if working_image_models:
+                image_sidecar = {
+                    "sidecar": "OPEN_IMAGE_GATEWAY",
+                    "image_path": _derive_images_path(discovered_path),
+                    "auth_header": (auth_headers or {}).get("Authorization"),
+                    "working_image_models": working_image_models,
+                    "advertised_image_count": len(image_models),
+                }
+                if host_tier not in ("GOLD", "SILVER"):
+                    host_tier = "OPEN_IMAGE_GATEWAY"
+
         # 2026-10-09: gateway-behaviour signals. These are what the payload triage
         # found on the wired fleet — injected system prompts, injected toolsets,
         # injected personas and owner-ID leaks. Capture them at discovery time so a
@@ -2130,6 +2484,9 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
             "tested_models_count": len(results),
             "working_models_count": len(working),
             "working_models": working,
+            "image_models_advertised": image_models[:20],
+            "working_image_models": working_image_models,
+            "sidecar": image_sidecar,
             "partial_models": partial,
             "all_results": results,
             "gateway_signals": gateway_signals,
